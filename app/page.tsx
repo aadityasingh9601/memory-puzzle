@@ -59,8 +59,13 @@ export default function Home() {
 
   // Initialize game when player images are loaded
   useEffect(() => {
-    if (player) {
-      initializeGame();
+    if (player && !currentSessionId) {
+      // Only initialize if there's no active game session
+      // Small delay to ensure playerImages state is updated
+      const timer = setTimeout(() => {
+        initializeGame();
+      }, 100);
+      return () => clearTimeout(timer);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [player, playerImages]);
@@ -120,13 +125,76 @@ export default function Home() {
       try {
         const updatedPlayer = await getOrCreatePlayer(player.name);
         setPlayer(updatedPlayer);
-        // Reinitialize game with new images if game hasn't started
-        if (!currentSessionId) {
-          initializeGame();
+        
+        // Update playerImages state with the latest from database
+        if (updatedPlayer.custom_images && updatedPlayer.custom_images.length > 0) {
+          setPlayerImages(updatedPlayer.custom_images);
+        }
+        
+        // If there's an active game, update tiles to use custom images
+        if (currentSessionId && tiles.length > 0) {
+          // Use the updated images from the database
+          const imagesToUse = updatedPlayer.custom_images || newImages;
+          if (imagesToUse && imagesToUse.length >= 8) {
+            updateTilesWithCustomImages(imagesToUse);
+          }
+        } else if (!currentSessionId) {
+          // Reinitialize game with new images if game hasn't started
+          // Small delay to ensure state is updated
+          setTimeout(() => {
+            initializeGame();
+          }, 200);
         }
       } catch (error) {
         console.error('Failed to reload player data:', error);
       }
+    }
+  };
+
+  // Function to update existing tiles with custom images while preserving game state
+  const updateTilesWithCustomImages = (customImages: string[]) => {
+    if (customImages.length < 8 || tiles.length === 0) {
+      // Not enough custom images or no tiles, keep current state
+      return;
+    }
+
+    // Get unique images currently in use (both emojis and URLs)
+    const currentImageSet = new Set(tiles.map(t => t.image));
+    const isUsingEmojis = Array.from(currentImageSet).some(img => !img.startsWith('http'));
+    
+    if (!isUsingEmojis) {
+      // Already using custom images, no need to update
+      return;
+    }
+
+    // Create a mapping from old images to new custom images
+    const selectedCustomImages = customImages.slice(0, 8);
+    const oldImages = Array.from(currentImageSet).filter(img => !img.startsWith('http'));
+    
+    // Create mapping: old emoji -> new custom image
+    const imageMapping = new Map<string, string>();
+    oldImages.forEach((oldImg, index) => {
+      if (index < selectedCustomImages.length) {
+        imageMapping.set(oldImg, selectedCustomImages[index]);
+      }
+    });
+
+    // Update tiles with custom images while preserving state
+    const updatedTiles = tiles.map(tile => {
+      const newImage = imageMapping.get(tile.image) || tile.image;
+      return {
+        ...tile,
+        image: newImage,
+      };
+    });
+
+    setTiles(updatedTiles);
+    
+    // Save the updated state asynchronously (don't await to avoid blocking)
+    if (currentSessionId && player) {
+      setTimeout(() => {
+        performSave();
+      }, 500);
     }
   };
 
@@ -162,14 +230,19 @@ export default function Home() {
     // Use custom images if available (need at least 8 for 8 pairs), otherwise use default emojis
     let imagesToUse: string[];
     
+    // Get the most up-to-date custom images
     const currentPlayerImages = player?.custom_images || playerImages;
-    if (currentPlayerImages && currentPlayerImages.length >= 8) {
-      // Use custom images - take first 8 and duplicate them
+    console.log('Initializing game with custom images:', currentPlayerImages?.length || 0);
+    
+    if (currentPlayerImages && Array.isArray(currentPlayerImages) && currentPlayerImages.length >= 2) {
+      // Use custom images - take first 2 and duplicate them
       const selectedImages = currentPlayerImages.slice(0, 8);
       imagesToUse = [...selectedImages, ...selectedImages];
+      console.log('Using custom images for game');
     } else {
       // Use default emoji images
       imagesToUse = [...IMAGES, ...IMAGES];
+      console.log('Using default emoji images');
     }
 
     const shuffled = imagesToUse
@@ -332,7 +405,28 @@ export default function Home() {
               </Button>
             )}
             <Button
-              onClick={initializeGame}
+              onClick={() => {
+                // Force reload player data to get latest custom images before resetting
+                if (player) {
+                  getOrCreatePlayer(player.name)
+                    .then(updatedPlayer => {
+                      setPlayer(updatedPlayer);
+                      if (updatedPlayer.custom_images && updatedPlayer.custom_images.length > 0) {
+                        setPlayerImages(updatedPlayer.custom_images);
+                      }
+                      // Small delay to ensure state is updated
+                      setTimeout(() => {
+                        initializeGame();
+                      }, 100);
+                    })
+                    .catch(error => {
+                      console.error('Failed to refresh player:', error);
+                      initializeGame();
+                    });
+                } else {
+                  initializeGame();
+                }
+              }}
               variant="outline"
               size="lg"
               className="gap-2"
@@ -352,15 +446,68 @@ export default function Home() {
               games={savedGames}
               onResume={async (sessionId) => {
                 const game = savedGames.find(g => g.id === sessionId);
-                if (game) {
+                if (game && player) {
+                  // Refresh player data to get latest custom images
+                  let currentPlayerImages: string[] = [];
+                  try {
+                    const refreshedPlayer = await getOrCreatePlayer(player.name);
+                    setPlayer(refreshedPlayer);
+                    if (refreshedPlayer.custom_images && refreshedPlayer.custom_images.length > 0) {
+                      currentPlayerImages = refreshedPlayer.custom_images;
+                      setPlayerImages(currentPlayerImages);
+                    } else {
+                      currentPlayerImages = playerImages;
+                    }
+                  } catch (error) {
+                    console.error('Failed to refresh player data:', error);
+                    currentPlayerImages = player?.custom_images || playerImages;
+                  }
+
                   // Restore the game state - ensure matched tiles stay flipped
-                  const restoredTiles = game.tiles_state.map(tile => ({
+                  let restoredTiles = game.tiles_state.map(tile => ({
                     id: tile.id,
                     image: tile.image,
                     isMatched: tile.isMatched || false,
                     // Matched tiles must be flipped, unmatched tiles should be unflipped
                     isFlipped: tile.isMatched ? true : false,
                   }));
+                  
+                  // If player has custom images, use them to replace emojis
+                  if (currentPlayerImages && currentPlayerImages.length >= 2) {
+                    // Check if saved game was using emojis
+                    const savedImages = new Set(restoredTiles.map(t => t.image));
+                    const wasUsingEmojis = Array.from(savedImages).some(img => !img.startsWith('http'));
+                    
+                    if (wasUsingEmojis) {
+                      // Map emojis to custom images
+                      const selectedCustomImages = currentPlayerImages.slice(0, 8);
+                      const oldEmojis = Array.from(savedImages).filter(img => !img.startsWith('http'));
+                      
+                      // Create mapping: map each unique emoji to a custom image
+                      const imageMapping = new Map<string, string>();
+                      oldEmojis.forEach((oldImg, index) => {
+                        if (index < selectedCustomImages.length) {
+                          imageMapping.set(oldImg, selectedCustomImages[index]);
+                        }
+                      });
+
+                      console.log('Replacing emojis with custom images on resume:', imageMapping.size, 'mappings');
+
+                      // Update ALL tiles to use custom images (both matched and unmatched)
+                      restoredTiles = restoredTiles.map(tile => {
+                        const customImage = imageMapping.get(tile.image);
+                        return {
+                          ...tile,
+                          image: customImage || tile.image, // Use custom image if mapping exists, otherwise keep original
+                        };
+                      });
+                    } else {
+                      // Game already using custom images, keep them as-is
+                      console.log('Resumed game already using custom images');
+                    }
+                  } else {
+                    console.log('Not enough custom images on resume:', currentPlayerImages?.length || 0);
+                  }
                   
                   setTiles(restoredTiles);
                   setMoves(game.moves);
